@@ -14,6 +14,7 @@
 
 #include "wifi_manager.h"
 #include "sd_card.h"
+#include "wifi_cfg.h"
 
 static const char *TAG = "WiFiMgr";
 
@@ -311,8 +312,110 @@ static bool load_configured(char *ssid, size_t ssid_sz, char *pass, size_t pass_
     return have_nvs;
 }
 
+/* MULTI-WIFI-BEGIN (marker for test/connect/run.sh: this block is
+ * compiled on a PC against fakes; keep it self-contained)
+ *
+ * Read every network listed in /sdcard/wifi.cfg into `out` (see
+ * wifi_cfg.h). Returns the number found, 0 if the file is missing or
+ * has no usable entry. */
+static int load_list_from_file(wifi_cfg_entry_t *out, int max)
+{
+    char *buf = NULL;
+    size_t len = 0;
+    if (sd_card_read_file("/sdcard/wifi.cfg", &buf, &len) != ESP_OK) return 0;
+    int n = wifi_cfg_parse(buf, len, out, max);
+    free(buf);
+    return n;
+}
+
+/* Maximum number of networks tried in one connect request. A network
+ * that is in range but refuses us (wrong password) fails quickly; a
+ * weak one can take a while, so do not keep the user waiting forever. */
+#define CONNECT_MAX_ATTEMPTS 3
+
+/* Several networks are configured: scan, then try the configured ones
+ * that are in range, strongest signal first, until one connects. This
+ * is what lets one wifi.cfg serve e.g. home and school.
+ *
+ * Note: a scan does not list hidden networks, so with more than one
+ * network in wifi.cfg a hidden SSID is never chosen. (With a single
+ * network the old direct connect is used, which still works for
+ * hidden SSIDs.) */
+static esp_err_t connect_best_of(const wifi_cfg_entry_t *known, int nknown)
+{
+    /* This runs on a task with a small stack: keep the scan buffers
+     * on the heap. */
+    wifi_scan_result_t *scan = (wifi_scan_result_t *)malloc(
+        sizeof(wifi_scan_result_t) * WIFI_SCAN_MAX_RESULTS);
+    wifi_cfg_visible_t *seen = (wifi_cfg_visible_t *)malloc(
+        sizeof(wifi_cfg_visible_t) * WIFI_SCAN_MAX_RESULTS);
+    if (!scan || !seen) {
+        free(scan);
+        free(seen);
+        return ESP_ERR_NO_MEM;
+    }
+
+    /* Show "connecting" in the UI while we scan. */
+    set_state(WIFI_STATE_CONNECTING);
+
+    int nscan = 0;
+    esp_err_t err = wifi_manager_scan(scan, WIFI_SCAN_MAX_RESULTS, &nscan);
+    if (err != ESP_OK) {
+        free(scan);
+        free(seen);
+        /* Scan refused because another operation is running: tell the
+         * caller as before. Anything else counts as a failed connect. */
+        if (err != ESP_ERR_INVALID_STATE) set_state(WIFI_STATE_ERROR);
+        return err;
+    }
+    for (int i = 0; i < nscan; i++) {
+        snprintf(seen[i].ssid, sizeof(seen[i].ssid), "%s", scan[i].ssid);
+        seen[i].rssi = scan[i].rssi;
+    }
+    free(scan);
+
+    int order[WIFI_CFG_MAX_NETWORKS];
+    int ncand = wifi_cfg_rank(known, nknown, seen, nscan, order, WIFI_CFG_MAX_NETWORKS);
+    free(seen);
+
+    if (ncand == 0) {
+        ESP_LOGW(TAG, "None of the %d configured networks is in range", nknown);
+        set_state(WIFI_STATE_ERROR);
+        return ESP_FAIL;
+    }
+
+    err = ESP_FAIL;
+    for (int i = 0; i < ncand && i < CONNECT_MAX_ATTEMPTS; i++) {
+        const wifi_cfg_entry_t *e = &known[order[i]];
+        ESP_LOGI(TAG, "WiFi: trying %s (%d of %d in range)", e->ssid, i + 1, ncand);
+        err = wifi_manager_connect_to(e->ssid, e->pass, false);
+        if (err == ESP_OK) return ESP_OK;
+        /* Someone else grabbed the radio: do not hammer it. */
+        if (err == ESP_ERR_INVALID_STATE) return err;
+    }
+    return err;
+}
+
 extern "C" esp_err_t wifi_manager_connect(void)
 {
+    /* More than one network in wifi.cfg: pick the best one in range.
+     * The list is heap-allocated: this runs on a 4 KB task stack. */
+    wifi_cfg_entry_t *list = (wifi_cfg_entry_t *)malloc(
+        sizeof(wifi_cfg_entry_t) * WIFI_CFG_MAX_NETWORKS);
+    int n = list ? load_list_from_file(list, WIFI_CFG_MAX_NETWORKS) : 0;
+    if (n > 1) {
+        esp_err_t err = connect_best_of(list, n);
+        memset(list, 0, sizeof(wifi_cfg_entry_t) * WIFI_CFG_MAX_NETWORKS);  /* passwords */
+        free(list);
+        return err;
+    }
+    if (list) {
+        memset(list, 0, sizeof(wifi_cfg_entry_t) * WIFI_CFG_MAX_NETWORKS);
+        free(list);
+    }
+
+    /* Zero or one network in the file: the original behaviour (the
+     * file if present, else the network remembered in NVS). */
     char ssid[33] = "", pass[65] = "";
     if (!load_configured(ssid, sizeof(ssid), pass, sizeof(pass), true)) {
         ESP_LOGE(TAG, "No WiFi credentials found");
@@ -320,6 +423,7 @@ extern "C" esp_err_t wifi_manager_connect(void)
     }
     return wifi_manager_connect_to(ssid, pass, false);
 }
+/* MULTI-WIFI-END */
 
 extern "C" esp_err_t wifi_manager_start_ap(const char *ssid, const char *password)
 {
@@ -722,10 +826,30 @@ extern "C" esp_err_t wifi_manager_scan(wifi_scan_result_t *results, int max_resu
 extern "C" esp_err_t wifi_manager_save_to_file(const char *ssid, const char *password)
 {
     if (!ssid) return ESP_ERR_INVALID_ARG;
-    char buf[33 + 1 + 64 + 1 + 1];
-    int len = snprintf(buf, sizeof(buf), "%s\n%s\n", ssid, password ? password : "");
-    if (len < 0 || (size_t)len >= sizeof(buf)) return ESP_ERR_INVALID_SIZE;
-    return sd_card_write_file("/sdcard/wifi.cfg", buf, (size_t)len);
+
+    /* Add the network to the ones already in wifi.cfg (or update its
+     * password) instead of replacing the file, so a network picked on
+     * the device does not wipe the others. Heap buffers: this runs on a
+     * small task stack. */
+    wifi_cfg_entry_t *list = (wifi_cfg_entry_t *)calloc(
+        WIFI_CFG_MAX_NETWORKS, sizeof(wifi_cfg_entry_t));
+    const size_t buf_sz = WIFI_CFG_MAX_NETWORKS * (WIFI_CFG_SSID_MAX + WIFI_CFG_PASS_MAX + 2) + 1;
+    char *buf = (char *)malloc(buf_sz);
+    esp_err_t err = ESP_ERR_NO_MEM;
+    if (list && buf) {
+        int n = load_list_from_file(list, WIFI_CFG_MAX_NETWORKS);
+        n = wifi_cfg_upsert(list, n, WIFI_CFG_MAX_NETWORKS, ssid, password);
+        int len = (n < 0) ? -1 : wifi_cfg_format(list, n, buf, buf_sz);
+        if (len < 0) {
+            /* invalid SSID/password, or the list of 8 is full */
+            err = ESP_ERR_INVALID_SIZE;
+        } else {
+            err = sd_card_write_file("/sdcard/wifi.cfg", buf, (size_t)len);
+        }
+    }
+    if (list) { memset(list, 0, WIFI_CFG_MAX_NETWORKS * sizeof(wifi_cfg_entry_t)); free(list); }
+    if (buf) { memset(buf, 0, buf_sz); free(buf); }
+    return err;
 }
 
 extern "C" wifi_state_t wifi_manager_get_state(void) { return s_state; }
