@@ -1,0 +1,55 @@
+# Test build of the Draftling firmware for the Waveshare ESP32-S3-RLCD-4.2.
+# Lives ONLY on the personal branch "multi-wifi-build" (never in a pull
+# request to the maintainer). Runs on every push to that branch, or by
+# hand from the Actions tab ("Run workflow").
+name: Build RLCD 4.2 firmware
+
+on:
+  push:
+    branches: [multi-wifi-build]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # Espressif's official build image; Draftling needs ESP-IDF 6.1 or newer.
+    container:
+      image: espressif/idf:release-v6.1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: bash
+        run: |
+          # The image's entrypoint (which sets up ESP-IDF) is not used in
+          # GitHub container jobs, so do it here.
+          . "$IDF_PATH/export.sh"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd firmware
+          idf.py --preset waveshare_rlcd42 build
+
+      - name: Make one flashable image
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware/build/waveshare_rlcd42
+          python -m esptool --chip esp32s3 merge_bin \
+            -o draftling-rlcd42-full.bin @flash_args
+          ls -l draftling-rlcd42-full.bin
+
+      - name: Collect the files
+        shell: bash
+        run: |
+          mkdir out
+          B=firmware/build/waveshare_rlcd42
+          cp "$B/draftling-rlcd42-full.bin" out/
+          cp "$B/flasher_args.json" out/ || true
+          cp "$B"/*.bin out/ 2>/dev/null || true
+          cp "$B"/bootloader/bootloader.bin out/ || true
+          cp "$B"/partition_table/partition-table.bin out/ || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: draftling-rlcd42
+          path: out/
